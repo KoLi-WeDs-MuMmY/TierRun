@@ -47,6 +47,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -107,50 +108,69 @@ fun TierRunApp(vm: AppViewModel) {
     }
 
     Scaffold(
-        containerColor = TierColors.Background,
+        containerColor = TierColors.Obsidian,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("TierRun", fontWeight = FontWeight.Bold, fontSize = 21.sp)
-                        Text(
-                            "Local AI split between RAM and storage",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TierColors.TextMuted,
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.width(10.dp).height(26.dp).clip(RoundedCornerShape(4.dp))
+                                .background(
+                                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                                        listOf(TierColors.Violet, TierColors.Teal),
+                                    ),
+                                ),
                         )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                "TierRun",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 21.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                "obsidian · local ai",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TierColors.TextFaint,
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = TierColors.Background,
+                    containerColor = TierColors.Obsidian,
                     titleContentColor = TierColors.Text,
                 ),
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = TierColors.Surface) {
+            NavigationBar(containerColor = TierColors.Obsidian, tonalElevation = 0.dp) {
                 NavigationBarItem(
                     selected = tab == 0,
                     onClick = { vm.selectTab(0) },
                     icon = { Icon(Icons.Default.Search, contentDescription = null) },
                     label = { Text("Models") },
+                    colors = obsidianNavColors(),
                 )
                 NavigationBarItem(
                     selected = tab == 1,
                     onClick = { vm.selectTab(1) },
                     icon = { Icon(Icons.Default.Email, contentDescription = null) },
                     label = { Text("Chat") },
+                    colors = obsidianNavColors(),
                 )
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { vm.selectTab(2) },
                     icon = { Icon(Icons.Default.Info, contentDescription = null) },
                     label = { Text("Device") },
+                    colors = obsidianNavColors(),
                 )
             }
         },
     ) { padding ->
-        Box(Modifier.padding(padding).fillMaxSize()) {
+        Box(Modifier.padding(padding).fillMaxSize().background(TierColors.ObsidianGlow)) {
             when (tab) {
                 0 -> ModelsScreen(vm)
                 1 -> ChatScreen(vm)
@@ -161,6 +181,15 @@ fun TierRunApp(vm: AppViewModel) {
 }
 
 // ---------------------------------------------------------------------- shared UI helpers
+
+@Composable
+private fun obsidianNavColors() = NavigationBarItemDefaults.colors(
+    selectedIconColor = TierColors.Violet,
+    selectedTextColor = TierColors.Violet,
+    indicatorColor = TierColors.Violet.copy(alpha = 0.16f),
+    unselectedIconColor = TierColors.TextFaint,
+    unselectedTextColor = TierColors.TextFaint,
+)
 
 fun fitColor(fit: FitLevel): Color = when (fit) {
     FitLevel.SAFE -> TierColors.Green

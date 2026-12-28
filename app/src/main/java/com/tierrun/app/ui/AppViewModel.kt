@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.res.Configuration
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.tierrun.app.core.AppTrimmer
+import com.tierrun.app.core.ContextCompactor
+import com.tierrun.app.core.ContextStore
 import com.tierrun.app.core.DeviceProfiler
 import com.tierrun.app.core.Formatters
 import com.tierrun.app.core.MemoryPlanner
@@ -48,11 +51,26 @@ data class EngineUiState(
     val generating: Boolean = false,
 )
 
+data class ContextStatus(
+    val usedTokens: Int = 0,
+    val limitTokens: Int = 0,
+    val fraction: Double = 0.0,
+    val ramBudgetTokens: Int = 0,
+    val romBudgetTokens: Int = 0,
+    val summary: String = "",
+    val archivedTurns: Int = 0,
+    val romBytes: Long = 0L,
+    val summarising: Boolean = false,
+) {
+    val triggerFraction: Double get() = ContextCompactor.SUMMARY_TRIGGER_FRACTION
+}
+
 class AppViewModel(application: Application) : AndroidViewModel(application), ComponentCallbacks2 {
     private val appContext: Context = application.applicationContext
     private val store = ModelStore(appContext)
     private val hf = HuggingFaceClient()
     private val engine = LlamaEngine()
+    private val contextStore = ContextStore(appContext)
     private val settings = appContext.getSharedPreferences("tierrun_settings", Context.MODE_PRIVATE)
 
     private val _tab = MutableStateFlow(0)
@@ -111,12 +129,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
     private val _chat = MutableStateFlow<List<ChatTurn>>(emptyList())
     val chat: StateFlow<List<ChatTurn>> = _chat.asStateFlow()
 
+    private val _chatMode = MutableStateFlow(ChatMode.fromId(settings.getString(KEY_CHAT_MODE, null)))
+    val chatMode: StateFlow<ChatMode> = _chatMode.asStateFlow()
+
+    private val _contextStatus = MutableStateFlow(ContextStatus())
+    val contextStatus: StateFlow<ContextStatus> = _contextStatus.asStateFlow()
+
     @Volatile
     private var stopRequest: String? = null
 
     @Volatile
     private var loadCancelled: Boolean = false
     private var watchdogJob: Job? = null
+    private var loadWatchJob: Job? = null
+    private var summariseJob: Job? = null
     private val seenCompleted = HashSet<String>()
 
     init {
@@ -406,6 +432,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
             refreshModels()
             return
         }
+        // Ask Android to kill background apps of other apps first, so more RAM is free for the model.
+        val trimmed = AppTrimmer.trimOtherApps(appContext)
         val fresh = DeviceProfiler.refreshMemory(appContext, _device.value)
         _device.value = fresh
         val plan = MemoryPlanner.plan(fresh, MemoryPlanner.shapeOf(record), _contextLimit.value, record.contextLength)
@@ -417,7 +445,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
         loadCancelled = false
         stopRequest = null
         _engineState.value = EngineUiState(loading = true, loadingModelId = record.id, loadProgress = 0f)
-        _actionMessage.value = null
+        _actionMessage.value = if (trimmed > 0) "Closed $trimmed background app${if (trimmed == 1) "" else "s"} to free RAM for the model." else null
+        // Watch memory while the model loads. If the model is too big for the free RAM now,
+        // cancel the load automatically instead of letting Android kill the app.
+        loadWatchJob?.cancel()
+        loadWatchJob = viewModelScope.launch(Dispatchers.Default) {
+            while (isActive && _engineState.value.loading) {
+                delay(1000L)
+                val snap = DeviceProfiler.memorySnapshot(appContext)
+                val low = snap.lowMemory || (snap.thresholdBytes > 0L && snap.availRamBytes <= snap.thresholdBytes)
+                val dropped = plan.minimumRamBytes > 0L && snap.availRamBytes < plan.minimumRamBytes
+                if (low || dropped) {
+                    loadCancelled = true
+                    _engineState.update {
+                        it.copy(memoryNotice = "Model is too big for the free RAM right now. Load cancelled automatically.")
+                    }
+                    _actionMessage.value = "Model is too big for the free RAM right now. Load cancelled automatically."
+                    break
+                }
+            }
+        }
         viewModelScope.launch {
             try {
                 val info = withContext(Dispatchers.IO) {
@@ -430,17 +477,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
                         },
                     )
                 }
+                loadWatchJob?.cancel()
+                loadWatchJob = null
                 _loaded.value = info
                 _chat.value = emptyList()
+                resetContextForLoad(record.id, plan.contextSize)
                 _engineState.value = EngineUiState()
                 _tab.value = 1
             } catch (c: CancellationException) {
+                loadWatchJob?.cancel()
+                loadWatchJob = null
                 _engineState.value = EngineUiState()
                 throw c
             } catch (t: Throwable) {
+                loadWatchJob?.cancel()
+                loadWatchJob = null
                 _loaded.value = null
                 val message = if (loadCancelled) {
-                    "Load stopped because Android reported low memory. Close other apps and try again."
+                    "Load cancelled: the model is too big for the free RAM right now. Close other apps and try again."
                 } else {
                     describeEngineError(t)
                 }
@@ -459,9 +513,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
             loadCancelled = true
             return
         }
+        loadWatchJob?.cancel()
+        loadWatchJob = null
+        summariseJob?.cancel()
+        summariseJob = null
         engine.close()
         _loaded.value = null
         _chat.value = emptyList()
+        _contextStatus.value = ContextStatus()
         _engineState.value = EngineUiState()
         stopRequest = null
     }
@@ -471,7 +530,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
             _actionMessage.value = "Stop generation before clearing the chat."
             return
         }
+        summariseJob?.cancel()
+        summariseJob = null
+        engine.loaded?.modelId?.let { contextStore.clear(it) }
         _chat.value = emptyList()
+        refreshContextStatus()
+    }
+
+    fun setChatMode(mode: ChatMode) {
+        if (_chatMode.value == mode) return
+        _chatMode.value = mode
+        settings.edit().putString(KEY_CHAT_MODE, mode.id).apply()
     }
 
     fun stopGeneration() {
@@ -497,8 +566,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
 
         val contextSize = plan?.contextSize ?: info.contextSize
         val maxNew = minOf(512, max(32, contextSize / 2))
-        val promptBudget = max(64, contextSize - maxNew - 24)
+        // RAM share: recent turns use at most 60% of the context window. The older 40% lives on
+        // ROM as a short summary, added to the system prompt below.
+        val ramShareBudget = ContextCompactor.ramBudgetTokens(contextSize)
+        val promptBudget = max(64, minOf(contextSize - maxNew - 24, ramShareBudget))
         val (promptTurns, dropped) = buildPromptPairs(_chat.value.dropLast(1), promptBudget)
+        refreshContextStatus()
         stopRequest = null
         _engineState.update { it.copy(generating = true, memoryNotice = null) }
 
@@ -525,6 +598,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
                     engine.generate(
                         history = promptTurns,
                         maxNewTokens = maxNew,
+                        systemPrompt = buildSystemPrompt(),
                         stopReason = { stopRequest },
                         onToken = { piece -> appendToAssistant(piece) },
                     )
@@ -595,6 +669,88 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
         }
         _engineState.update { it.copy(generating = false) }
         stopRequest = null
+        refreshContextStatus()
+        if (result != null && !result.stoppedByMemoryGuard) {
+            launchBackgroundSummary()
+        }
+    }
+
+    // ------------------------------------------------------------------ context RAM/ROM split
+
+    private fun buildSystemPrompt(): String {
+        val base = _chatMode.value.systemPrompt
+        val summary = _contextStatus.value.summary
+        if (summary.isBlank()) return base
+        return base + "\n\nSummary of earlier conversation (older turns are saved on storage):\n" + summary
+    }
+
+    private fun resetContextForLoad(modelId: String, contextSize: Int) {
+        val stored = contextStore.load(modelId)
+        _contextStatus.value = ContextStatus(
+            limitTokens = contextSize,
+            ramBudgetTokens = ContextCompactor.ramBudgetTokens(contextSize),
+            romBudgetTokens = ContextCompactor.romBudgetTokens(contextSize),
+            summary = stored.summary,
+            archivedTurns = stored.archivedTurns,
+            romBytes = stored.romBytes,
+        )
+    }
+
+    private fun refreshContextStatus() {
+        val contextSize = engine.loaded?.contextSize ?: return
+        val turns = _chat.value
+        val current = _contextStatus.value
+        _contextStatus.value = current.copy(
+            usedTokens = ContextCompactor.estimateTokens(turns),
+            limitTokens = contextSize,
+            fraction = ContextCompactor.usageFraction(turns, contextSize),
+            ramBudgetTokens = ContextCompactor.ramBudgetTokens(contextSize),
+            romBudgetTokens = ContextCompactor.romBudgetTokens(contextSize),
+        )
+    }
+
+    /**
+     * After the 35% mark, the older half of the chat is summarised in the background on a worker
+     * thread. The summary and raw archive go to ROM; RAM keeps only the summary and recent turns.
+     */
+    private fun launchBackgroundSummary() {
+        val modelId = engine.loaded?.modelId ?: return
+        val contextSize = engine.loaded?.contextSize ?: return
+        val turns = _chat.value.filter { it.role == "user" || it.role == "assistant" }
+        if (!ContextCompactor.shouldSummarise(turns, contextSize)) return
+        if (summariseJob?.isActive == true) return
+        _contextStatus.update { it.copy(summarising = true) }
+        summariseJob = viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val (recent, remaining) = ContextCompactor.split(turns)
+                if (remaining.isEmpty()) return@launch
+                val summaryBudgetChars = max(200, ContextCompactor.romBudgetTokens(contextSize) * 3)
+                val previous = _contextStatus.value.summary
+                val added = ContextCompactor.summarise(remaining, summaryBudgetChars)
+                val merged = listOf(previous, added).filter { it.isNotBlank() }.joinToString("\n")
+                    .let { if (it.length > summaryBudgetChars) it.takeLast(summaryBudgetChars) else it }
+                contextStore.save(modelId, merged, remaining)
+                val stored = contextStore.load(modelId)
+                _contextStatus.update {
+                    it.copy(
+                        summary = merged,
+                        archivedTurns = stored.archivedTurns,
+                        romBytes = stored.romBytes,
+                        summarising = false,
+                    )
+                }
+                // Keep only the recent turns in RAM for the visible chat window.
+                _chat.update { list ->
+                    val keep = recent.size + 1
+                    if (list.size > keep) list.takeLast(keep) else list
+                }
+                refreshContextStatus()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                _contextStatus.update { it.copy(summarising = false) }
+            }
+        }
     }
 
     private fun buildPromptPairs(all: List<ChatTurn>, promptBudget: Int): Pair<List<ChatTurn>, Int> {
@@ -735,6 +891,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
 
     companion object {
         private const val KEY_CONTEXT = "context_limit"
+        private const val KEY_CHAT_MODE = "chat_mode"
         private const val STORAGE_RESERVE_BYTES = 128L * MemoryPlanner.MIB
         private const val STALE_TASK_MS = 6_000L
 

@@ -5,6 +5,7 @@ import com.tierrun.app.model.MemoryPlan
 import com.tierrun.app.model.ModelRecord
 import net.ladenthin.llama.LlamaModel
 import net.ladenthin.llama.args.CacheType
+import net.ladenthin.llama.args.FlashAttn
 import net.ladenthin.llama.args.LazyMode
 import net.ladenthin.llama.args.LoadMode
 import net.ladenthin.llama.callback.LoadProgressCallback
@@ -20,6 +21,8 @@ data class LoadedModelInfo(
     val threads: Int,
     val kvPrecision: String,
     val lazyMode: String,
+    val flashAttention: Boolean,
+    val moeCacheMib: Int,
     val loadedAt: Long,
 )
 
@@ -68,6 +71,13 @@ class LlamaEngine {
             com.tierrun.app.model.KvPrecision.Q8_0 -> CacheType.Q8_0
             com.tierrun.app.model.KvPrecision.Q4_0 -> CacheType.Q4_0
         }
+        // Keep a share of cold MoE experts cached in RAM, taken from spare budget left after the
+        // always-used core, KV cache and compute buffers. The rest reads from ROM through mmap.
+        val moeCacheMib = if (plan.coldBytes > 0L) {
+            (plan.coldResidentBytes / (1024L * 1024L)).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        } else {
+            0
+        }
         val params = ModelParameters()
             .setModel(record.path)
             .setCtxSize(plan.contextSize)
@@ -81,6 +91,9 @@ class LlamaEngine {
             .setLazyMode(if (plan.lazyMode == "on") LazyMode.ON else LazyMode.AUTO)
             .setCacheTypeK(cacheType)
             .setCacheTypeV(cacheType)
+            .setFlashAttn(FlashAttn.ON)
+            .enableContBatching()
+            .setMoeCacheMib(moeCacheMib)
             .setParallel(1)
             .setCacheRamMib(0)
             .disableKvOffload()
@@ -97,6 +110,8 @@ class LlamaEngine {
             threads = plan.threads,
             kvPrecision = plan.kvPrecision.label,
             lazyMode = plan.lazyMode,
+            flashAttention = true,
+            moeCacheMib = moeCacheMib,
             loadedAt = System.currentTimeMillis(),
         )
         model = created
@@ -115,6 +130,7 @@ class LlamaEngine {
     fun generate(
         history: List<ChatTurn>,
         maxNewTokens: Int,
+        systemPrompt: String = SYSTEM_PROMPT,
         stopReason: () -> String?,
         onToken: (String) -> Unit,
     ): GenerationResult {
@@ -123,7 +139,7 @@ class LlamaEngine {
             .filter { it.role == "user" || it.role == "assistant" }
             .map { Pair(it.role, it.content) }
         val params = InferenceParameters.empty()
-            .withMessages(SYSTEM_PROMPT, pairs)
+            .withMessages(systemPrompt, pairs)
             .withNPredict(maxNewTokens.coerceAtLeast(1))
             .withTemperature(0.7f)
             .withTopP(0.9f)
