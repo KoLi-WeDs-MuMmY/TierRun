@@ -1,0 +1,82 @@
+name: Import source and build debug APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import-build:
+    name: Import project, test and build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Import project source and push to main
+        run: |
+          set -euo pipefail
+          curl -fsSL -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+            "https://tmpfiles.org/wBAG8aMgUyTk/tierrun-src.tar.gz" -o /tmp/source-page.html
+          DL=$(grep -o 'https://tmpfiles.org/dl/[^"]*' /tmp/source-page.html | head -n 1)
+          test -n "$DL"
+          curl -fsSL -A "Mozilla/5.0 TierRun/1.0" "$DL" -o /tmp/tierrun-src.tar.gz
+          echo "afbb6fce19f61ae734ec1f5afe6b9855c67eb75e19e8f57521f8e509785f23ac  /tmp/tierrun-src.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/tierrun-src.tar.gz -C .
+          rm -f .github/workflows/import-source.yml
+          mkdir -p /tmp/wrap
+          (cd /tmp/wrap && touch settings.gradle && gradle wrapper --gradle-version 8.9 --distribution-type bin --no-daemon)
+          cp /tmp/wrap/gradlew /tmp/wrap/gradlew.bat .
+          mkdir -p gradle/wrapper
+          cp /tmp/wrap/gradle/wrapper/gradle-wrapper.jar /tmp/wrap/gradle/wrapper/gradle-wrapper.properties gradle/wrapper/
+          chmod +x gradlew
+          git config user.name "TierRun Builder"
+          git config user.email "tierrun@users.noreply.github.com"
+          git add -A
+          git commit -m "Import TierRun project source"
+          git push origin HEAD:main
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform and build tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Verify APK and 16 KB page alignment
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          ls -lh "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$APK" > /dev/null
+          echo "APK is aligned for 16 KB pages."
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: tierrun-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
