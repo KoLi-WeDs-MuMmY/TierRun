@@ -43,6 +43,7 @@ jobs:
           mkdir -p /tmp/wrap
           (cd /tmp/wrap && touch settings.gradle && gradle wrapper --gradle-version 8.9 --distribution-type bin --no-daemon)
           cp /tmp/wrap/gradlew /tmp/wrap/gradlew.bat .
+          mkdir -p gradle/wrapper
           cp /tmp/wrap/gradle/wrapper/gradle-wrapper.jar /tmp/wrap/gradle/wrapper/gradle-wrapper.properties gradle/wrapper/
           chmod +x gradlew
           git config user.name "TierRun Builder"
