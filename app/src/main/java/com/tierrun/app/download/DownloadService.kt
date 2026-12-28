@@ -1,6 +1,5 @@
 package com.tierrun.app.download
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -38,10 +37,13 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * One resumable model download at a time, kept alive by a foreground data-sync notification.
+ * Resumable model downloads, kept alive by a foreground data-sync notification.
+ * Requests run one at a time in arrival order; extra requests wait in a queue.
  * Completed files are parsed as GGUF and added to the library. Partial files stay as .part for resume.
  */
 class DownloadService : Service() {
@@ -49,9 +51,13 @@ class DownloadService : Service() {
     private val httpClient: OkHttpClient = HuggingFaceClient.defaultClient().newBuilder()
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
+    private val lock = Any()
+    private val pending = ArrayDeque<DownloadRequest>()
+    private var workerJob: Job? = null
     private var activeJob: Job? = null
     private var activeCall: Call? = null
     private var activeId: String? = null
+    private var inForeground: Boolean = false
 
     @Volatile
     private var cancelRequested: Boolean = false
@@ -71,73 +77,145 @@ class DownloadService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                val runningId = activeId
-                val job = activeJob
-                if (job != null && job.isActive) {
-                    if (runningId != request.id) {
-                        DownloadRepository.put(
-                            taskOf(
-                                request = request,
-                                status = DownloadStatus.FAILED,
-                                downloaded = partLength(request.destPath),
-                                total = request.totalBytes,
-                                error = "Another download is running. Wait for it to finish or cancel it first.",
-                            ),
+                val alreadyKnown = synchronized(lock) {
+                    activeId == request.id || pending.any { it.id == request.id }
+                }
+                if (alreadyKnown) {
+                    // Mark the task as queued/running again so it never looks lost, and keep
+                    // the foreground promise made by startForegroundService().
+                    if (!inForeground) {
+                        startForegroundNow(
+                            title = "Preparing download",
+                            text = request.displayName,
+                            downloaded = 0L,
+                            total = request.totalBytes,
+                            indeterminate = true,
                         )
+                        inForeground = true
                     }
                     return START_NOT_STICKY
                 }
-                activeId = request.id
-                cancelRequested = false
-                startForegroundNow(
-                    title = "Preparing download",
-                    text = request.displayName,
-                    downloaded = 0L,
-                    total = request.totalBytes,
-                    indeterminate = true,
-                )
-                DownloadRepository.put(
-                    taskOf(request, DownloadStatus.QUEUED, partLength(request.destPath), request.totalBytes, null),
-                )
-                activeJob = scope.launch { runDownload(request) }
+                enqueue(request)
             }
             ACTION_CANCEL -> {
                 val id = intent.getStringExtra(EXTRA_ID)
                 if (id != null) cancelDownload(id)
             }
-            else -> stopSelf()
+            else -> {
+                if (!isWorking()) stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        val id = activeId
-        if (id != null) {
-            val existing = DownloadRepository.get(id)
-            activeCall?.cancel()
-            activeJob?.cancel()
-            if (existing != null) {
+        activeCall?.cancel()
+        activeJob?.cancel()
+        workerJob?.cancel()
+        val now = System.currentTimeMillis()
+        DownloadRepository.tasks.value.values
+            .filter { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING }
+            .forEach { task ->
                 DownloadRepository.put(
-                    existing.copy(
+                    task.copy(
                         status = DownloadStatus.FAILED,
+                        bytesPerSecond = 0L,
                         error = "Android stopped the download service. Tap Retry to resume.",
-                        updatedAt = System.currentTimeMillis(),
+                        updatedAt = now,
                     ),
                 )
             }
+        synchronized(lock) {
+            pending.clear()
             activeId = null
         }
+        currentTaskId = null
+        queuedTaskIds.clear()
+        inForeground = false
         scope.cancel()
         super.onDestroy()
     }
 
+    private fun isWorking(): Boolean = synchronized(lock) { activeId != null || pending.isNotEmpty() }
+
+    private fun enqueue(request: DownloadRequest) {
+        synchronized(lock) { pending.addLast(request) }
+        queuedTaskIds.add(request.id)
+        DownloadRepository.put(
+            taskOf(request, DownloadStatus.QUEUED, partLength(request.destPath), request.totalBytes, null),
+        )
+        if (!inForeground) {
+            startForegroundNow(
+                title = "Queued download",
+                text = request.displayName,
+                downloaded = 0L,
+                total = request.totalBytes,
+                indeterminate = true,
+            )
+            inForeground = true
+        }
+        if (workerJob?.isActive != true) {
+            workerJob = scope.launch { processQueue() }
+        }
+    }
+
+    private suspend fun processQueue() {
+        try {
+            while (true) {
+                val next = synchronized(lock) { pending.pollFirst() } ?: break
+                queuedTaskIds.remove(next.id)
+                activeId = next.id
+                currentTaskId = next.id
+                cancelRequested = false
+                val job = scope.launch { runDownload(next) }
+                activeJob = job
+                job.join()
+                activeJob = null
+                activeCall = null
+                activeId = null
+                currentTaskId = null
+                cancelRequested = false
+            }
+        } finally {
+            activeId = null
+            currentTaskId = null
+            if (inForeground) {
+                inForeground = false
+                withContext(NonCancellable) {
+                    runCatching {
+                        ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_DETACH)
+                    }
+                }
+            }
+            withContext(NonCancellable) { stopSelf() }
+        }
+    }
+
     private fun cancelDownload(id: String) {
-        val existing = DownloadRepository.get(id)
+        val removedQueued = synchronized(lock) { pending.removeAll { it.id == id } }
+        if (removedQueued) {
+            queuedTaskIds.remove(id)
+            val task = DownloadRepository.get(id)
+            if (task != null) {
+                DownloadRepository.put(
+                    task.copy(
+                        status = DownloadStatus.CANCELLED,
+                        bytesPerSecond = 0L,
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+            }
+            if (!isWorking()) stopSelf()
+            return
+        }
         if (activeId == id) {
             cancelRequested = true
             activeCall?.cancel()
             activeJob?.cancel()
-        } else if (existing != null && existing.status != DownloadStatus.COMPLETED) {
+            return
+        }
+        val existing = DownloadRepository.get(id)
+        if (existing != null && existing.status != DownloadStatus.COMPLETED) {
             DownloadRepository.put(
                 existing.copy(
                     status = DownloadStatus.CANCELLED,
@@ -145,7 +223,7 @@ class DownloadService : Service() {
                     updatedAt = System.currentTimeMillis(),
                 ),
             )
-            if (activeId == null) stopSelf()
+            if (!isWorking()) stopSelf()
         }
     }
 
@@ -300,19 +378,7 @@ class DownloadService : Service() {
                 finalNotificationShown = true
             }
         } finally {
-            activeId = null
             activeCall = null
-            activeJob = null
-            cancelRequested = false
-            withContext(NonCancellable) {
-                runCatching {
-                    ServiceCompat.stopForeground(
-                        this@DownloadService,
-                        if (finalNotificationShown) ServiceCompat.STOP_FOREGROUND_DETACH else ServiceCompat.STOP_FOREGROUND_REMOVE,
-                    )
-                }
-                stopSelf()
-            }
         }
     }
 
@@ -494,6 +560,14 @@ class DownloadService : Service() {
         private const val CHANNEL_ID = "tierrun_downloads"
         private const val NOTIFICATION_ID = 4101
         private const val MIN_FREE_RESERVE = 64L * 1024L * 1024L
+
+        /** The task the service is downloading right now. Null when the service is not busy. */
+        @Volatile
+        private var currentTaskId: String? = null
+        private val queuedTaskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        /** True when the running service owns this task (current or waiting in its queue). */
+        fun ownsTask(id: String): Boolean = id == currentTaskId || queuedTaskIds.contains(id)
 
         fun start(
             context: Context,

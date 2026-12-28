@@ -267,7 +267,7 @@ fun ModelsScreen(vm: AppViewModel) {
         }
     }
 
-    val anyActive = tasks.values.any { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING }
+    val activeCount = tasks.values.count { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING }
     val taskList = tasks.values.sortedByDescending { it.updatedAt }
     val budget = MemoryPlanner.safeBudget(device)
     val planModel = models.firstOrNull { it.id == planModelId }
@@ -298,7 +298,6 @@ fun ModelsScreen(vm: AppViewModel) {
                 hfError = hfError,
                 directUrl = directUrl,
                 onDirectUrl = vm::onDirectUrlChange,
-                anyActive = anyActive,
                 onDirectDownload = {
                     askNotificationPermission()
                     vm.downloadDirectUrl()
@@ -314,7 +313,6 @@ fun ModelsScreen(vm: AppViewModel) {
                 filesError = if (selectedRepo == repo.id) filesError else null,
                 device = device,
                 contextLimit = contextLimit,
-                anyActive = anyActive,
                 onSelect = { vm.selectRepo(repo) },
                 onDownload = { file ->
                     askNotificationPermission()
@@ -323,7 +321,13 @@ fun ModelsScreen(vm: AppViewModel) {
             )
         }
         if (taskList.isNotEmpty()) {
-            item { SectionTitle("Downloads", "One download at a time. Partial files stay on disk for resume.") }
+            item {
+                SectionTitle(
+                    "Downloads",
+                    if (activeCount > 0) "$activeCount active. Downloads run one at a time, in order. Partial files stay on disk for resume."
+                    else "Partial files stay on disk for resume.",
+                )
+            }
             items(taskList, key = { "task_${it.id}" }) { task ->
                 DownloadRow(
                     task = task,
@@ -436,7 +440,6 @@ private fun DownloaderCard(
     hfError: String?,
     directUrl: String,
     onDirectUrl: (String) -> Unit,
-    anyActive: Boolean,
     onDirectDownload: () -> Unit,
 ) {
     ElevatedCard(colors = CardDefaults.elevatedCardColors(containerColor = TierColors.Surface)) {
@@ -505,7 +508,7 @@ private fun DownloaderCard(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { onDirectDownload() }),
                 )
-                Button(onClick = onDirectDownload, enabled = !anyActive) {
+                Button(onClick = onDirectDownload) {
                     Text("Download .gguf")
                 }
                 Text(
@@ -533,7 +536,6 @@ private fun RepoCard(
     filesError: String?,
     device: DeviceProfile,
     contextLimit: Int,
-    anyActive: Boolean,
     onSelect: () -> Unit,
     onDownload: (HfFile) -> Unit,
 ) {
@@ -578,7 +580,6 @@ private fun RepoCard(
                         file = file,
                         device = device,
                         contextLimit = contextLimit,
-                        anyActive = anyActive,
                         onDownload = { onDownload(file) },
                     )
                 }
@@ -592,7 +593,6 @@ private fun FileRow(
     file: HfFile,
     device: DeviceProfile,
     contextLimit: Int,
-    anyActive: Boolean,
     onDownload: () -> Unit,
 ) {
     val quick = remember(file.sizeBytes, device, contextLimit) {
@@ -607,9 +607,8 @@ private fun FileRow(
             Spacer(Modifier.weight(1f))
             Button(
                 onClick = onDownload,
-                enabled = !anyActive,
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            ) { Text(if (anyActive) "Busy" else "Download") }
+            ) { Text("Download") }
         }
         Text(
             file.path.substringAfterLast('/'),

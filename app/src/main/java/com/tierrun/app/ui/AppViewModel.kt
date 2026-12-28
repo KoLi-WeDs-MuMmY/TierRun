@@ -130,6 +130,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
                 if (newlyCompleted.isNotEmpty()) refreshModels()
             }
         }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(2000L)
+                reconcileDownloads()
+            }
+        }
+    }
+
+    /**
+     * Clears download tasks that claim to be queued or running but that no download service owns.
+     * This keeps a task left behind by a stopped service from blocking new downloads.
+     */
+    private fun reconcileDownloads() {
+        val now = System.currentTimeMillis()
+        DownloadRepository.tasks.value.values.forEach { task ->
+            val active = task.status == DownloadStatus.QUEUED || task.status == DownloadStatus.RUNNING
+            if (active && !DownloadService.ownsTask(task.id) && now - task.updatedAt > STALE_TASK_MS) {
+                DownloadRepository.put(
+                    task.copy(
+                        status = DownloadStatus.FAILED,
+                        bytesPerSecond = 0L,
+                        error = "The download stopped. Tap Retry to resume.",
+                        updatedAt = now,
+                    ),
+                )
+            }
+        }
     }
 
     // ------------------------------------------------------------------ navigation and device
@@ -285,17 +312,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
         repoId: String?,
         totalBytes: Long,
     ): Boolean {
-        val active = DownloadRepository.activeTask()
-        if (active != null) {
-            _actionMessage.value = "A download is already running. Wait for it or cancel it first."
-            return false
-        }
+        reconcileDownloads()
         val safeName = HuggingFaceClient.sanitizeFileName(fileName)
         val dir = store.modelsDir()
         val dest = File(dir, safeName)
         val existing = store.list().firstOrNull { it.fileName == safeName || it.path == dest.absolutePath }
         if (existing != null) {
             _actionMessage.value = "This file is already in your library. Delete it first to download it again."
+            return false
+        }
+        val inFlight = DownloadRepository.tasks.value.values.firstOrNull {
+            it.id == url && (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING)
+        }
+        if (inFlight != null) {
+            _actionMessage.value = "This file is already in the download queue."
             return false
         }
         if (totalBytes > 0L) {
@@ -706,6 +736,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
     companion object {
         private const val KEY_CONTEXT = "context_limit"
         private const val STORAGE_RESERVE_BYTES = 128L * MemoryPlanner.MIB
+        private const val STALE_TASK_MS = 6_000L
 
         fun validatedContext(value: Int): Int = when (value) {
             512, 1024, 2048, 4096 -> value
