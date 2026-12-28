@@ -14,6 +14,7 @@ enum class ChatMode(
     val accent: Color,
     val bubble: Color,
     val mono: Boolean,
+    val prompts: List<String>,
 ) {
     GENERAL(
         id = "general",
@@ -24,6 +25,7 @@ enum class ChatMode(
         accent = TierColors.Teal,
         bubble = Color(0xFF10131A),
         mono = false,
+        prompts = listOf("Explain this simply", "Make a short plan", "List pros and cons"),
     ),
     CODE(
         id = "code",
@@ -35,6 +37,7 @@ enum class ChatMode(
         accent = TierColors.Violet,
         bubble = Color(0xFF0D1018),
         mono = true,
+        prompts = listOf("Explain this code", "Fix this error", "Write a small function", "Add comments"),
     ),
     WRITE(
         id = "write",
@@ -45,6 +48,7 @@ enum class ChatMode(
         accent = TierColors.Gold,
         bubble = Color(0xFF14110D),
         mono = false,
+        prompts = listOf("Rewrite shorter", "Make it polite", "Write an email", "Fix grammar"),
     ),
     STUDY(
         id = "study",
@@ -55,6 +59,7 @@ enum class ChatMode(
         accent = TierColors.Sky,
         bubble = Color(0xFF0B1318),
         mono = false,
+        prompts = listOf("Quiz me", "Explain step by step", "Give 5 key points", "Make flash cards"),
     );
 
     companion object {

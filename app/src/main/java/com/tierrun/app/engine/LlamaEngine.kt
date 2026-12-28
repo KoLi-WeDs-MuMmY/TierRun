@@ -30,6 +30,7 @@ data class GenerationResult(
     val outputs: Int,
     val seconds: Double,
     val tokensPerSecond: Double,
+    val firstTokenSeconds: Double,
     val stoppedByUser: Boolean,
     val stoppedByMemoryGuard: Boolean,
 )
@@ -93,6 +94,7 @@ class LlamaEngine {
             .setCacheTypeV(cacheType)
             .setFlashAttn(FlashAttn.ON)
             .enableContBatching()
+            .setCacheReuse(CACHE_REUSE_TOKENS)
             .setMoeCacheMib(moeCacheMib)
             .setParallel(1)
             .setCacheRamMib(0)
@@ -130,6 +132,7 @@ class LlamaEngine {
     fun generate(
         history: List<ChatTurn>,
         maxNewTokens: Int,
+        temperature: Float = 0.7f,
         systemPrompt: String = SYSTEM_PROMPT,
         stopReason: () -> String?,
         onToken: (String) -> Unit,
@@ -141,7 +144,7 @@ class LlamaEngine {
         val params = InferenceParameters.empty()
             .withMessages(systemPrompt, pairs)
             .withNPredict(maxNewTokens.coerceAtLeast(1))
-            .withTemperature(0.7f)
+            .withTemperature(temperature)
             .withTopP(0.9f)
             .withTopK(40)
             .withRepeatPenalty(1.1f)
@@ -187,10 +190,12 @@ class LlamaEngine {
         val seconds = generationNs / 1_000_000_000.0
         val tokenCount = if (outputs > 1) outputs - 1 else outputs
         val tps = if (tokenCount > 0) tokenCount / seconds else 0.0
+        val firstTokenSeconds = if (firstNs > 0L) (firstNs - startNs).coerceAtLeast(1L) / 1_000_000_000.0 else seconds
         return GenerationResult(
             outputs = outputs,
             seconds = seconds,
             tokensPerSecond = tps,
+            firstTokenSeconds = firstTokenSeconds,
             stoppedByUser = stoppedByUser,
             stoppedByMemoryGuard = stoppedByMemory,
         )
@@ -209,6 +214,9 @@ class LlamaEngine {
     }
 
     companion object {
+        /** Shared prompt prefix tokens reused from the KV cache between turns. */
+        const val CACHE_REUSE_TOKENS = 256
+
         const val SYSTEM_PROMPT =
             "You are a helpful, concise assistant running locally on the user's phone. " +
                 "Give clear answers. If you are unsure, say so."

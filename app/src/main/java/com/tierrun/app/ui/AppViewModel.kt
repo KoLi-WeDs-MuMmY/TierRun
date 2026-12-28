@@ -65,6 +65,30 @@ data class ContextStatus(
     val triggerFraction: Double get() = ContextCompactor.SUMMARY_TRIGGER_FRACTION
 }
 
+data class ChatSettings(
+    val turbo: Boolean = false,
+    val replyLength: Int = 512,
+    val temperature: Float = 0.7f,
+    val customInstructions: String = "",
+)
+
+data class UsageStats(
+    val replies: Int = 0,
+    val tokens: Long = 0L,
+    val seconds: Double = 0.0,
+    val bestTps: Double = 0.0,
+) {
+    val averageTps: Double get() = if (seconds > 0.0) tokens / seconds else 0.0
+}
+
+data class BenchmarkResult(
+    val promptTps: Double = 0.0,
+    val replyTps: Double = 0.0,
+    val tokens: Int = 0,
+    val firstTokenMs: Long = 0L,
+    val whenText: String = "",
+)
+
 class AppViewModel(application: Application) : AndroidViewModel(application), ComponentCallbacks2 {
     private val appContext: Context = application.applicationContext
     private val store = ModelStore(appContext)
@@ -134,6 +158,29 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
 
     private val _contextStatus = MutableStateFlow(ContextStatus())
     val contextStatus: StateFlow<ContextStatus> = _contextStatus.asStateFlow()
+
+    private val _chatSettings = MutableStateFlow(
+        ChatSettings(
+            turbo = settings.getBoolean(KEY_TURBO, false),
+            replyLength = settings.getInt(KEY_REPLY_LENGTH, 512).let { if (it in listOf(128, 512, 1024)) it else 512 },
+            temperature = settings.getFloat(KEY_TEMPERATURE, 0.7f),
+            customInstructions = settings.getString(KEY_CUSTOM_INSTRUCTIONS, "") ?: "",
+        ),
+    )
+    val chatSettings: StateFlow<ChatSettings> = _chatSettings.asStateFlow()
+
+    private val _benchmark = MutableStateFlow<BenchmarkResult?>(null)
+    val benchmark: StateFlow<BenchmarkResult?> = _benchmark.asStateFlow()
+
+    private val _usageStats = MutableStateFlow(
+        UsageStats(
+            replies = settings.getInt(KEY_STAT_REPLIES, 0),
+            tokens = settings.getLong(KEY_STAT_TOKENS, 0L),
+            seconds = java.lang.Double.longBitsToDouble(settings.getLong(KEY_STAT_SECONDS, 0L)),
+            bestTps = java.lang.Double.longBitsToDouble(settings.getLong(KEY_STAT_BEST_TPS, 0L)),
+        ),
+    )
+    val usageStats: StateFlow<UsageStats> = _usageStats.asStateFlow()
 
     @Volatile
     private var stopRequest: String? = null
@@ -442,6 +489,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
             _actionMessage.value = plan.reasons.firstOrNull() ?: "Not safe to load on this device right now."
             return
         }
+        // Turbo speed preset: use every fast core for generation (capped at 8) instead of the
+        // cooler balanced thread count. It can be warmer and use a little more battery.
+        val effectivePlan = if (_chatSettings.value.turbo) {
+            val fast = fresh.bigCoreCount.coerceAtLeast(1)
+            val turboThreads = minOf(8, max(plan.threads, fast), fresh.cpuCount.coerceAtLeast(1))
+            plan.copy(threads = turboThreads)
+        } else {
+            plan
+        }
         loadCancelled = false
         stopRequest = null
         _engineState.value = EngineUiState(loading = true, loadingModelId = record.id, loadProgress = 0f)
@@ -470,7 +526,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
                 val info = withContext(Dispatchers.IO) {
                     engine.load(
                         record = record,
-                        plan = plan,
+                        plan = effectivePlan,
                         isCancelled = { loadCancelled },
                         onProgress = { progress ->
                             _engineState.update { if (it.loading) it.copy(loadProgress = progress) else it }
@@ -543,6 +599,124 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
         settings.edit().putString(KEY_CHAT_MODE, mode.id).apply()
     }
 
+    fun setTurbo(on: Boolean) {
+        if (_chatSettings.value.turbo == on) return
+        _chatSettings.value = _chatSettings.value.copy(turbo = on)
+        settings.edit().putBoolean(KEY_TURBO, on).apply()
+        if (engine.isLoaded()) _actionMessage.value = "Speed preset saved. Reload the model to apply it."
+    }
+
+    fun setReplyLength(tokens: Int) {
+        val valid = if (tokens in listOf(128, 512, 1024)) tokens else 512
+        _chatSettings.value = _chatSettings.value.copy(replyLength = valid)
+        settings.edit().putInt(KEY_REPLY_LENGTH, valid).apply()
+    }
+
+    fun setTemperature(value: Float) {
+        val clamped = value.coerceIn(0.0f, 1.5f)
+        _chatSettings.value = _chatSettings.value.copy(temperature = clamped)
+        settings.edit().putFloat(KEY_TEMPERATURE, clamped).apply()
+    }
+
+    fun setCustomInstructions(text: String) {
+        val clean = text.take(600)
+        _chatSettings.value = _chatSettings.value.copy(customInstructions = clean)
+        settings.edit().putString(KEY_CUSTOM_INSTRUCTIONS, clean).apply()
+    }
+
+    /** Deletes the summary and old-turn archive on ROM for the loaded model. */
+    fun clearSavedContext() {
+        if (_engineState.value.generating) {
+            _actionMessage.value = "Stop generation before clearing the saved context."
+            return
+        }
+        val modelId = engine.loaded?.modelId ?: return
+        summariseJob?.cancel()
+        summariseJob = null
+        contextStore.clear(modelId)
+        _contextStatus.update { it.copy(summary = "", archivedTurns = 0, romBytes = 0L, summarising = false) }
+        _actionMessage.value = "Saved context on storage was cleared."
+    }
+
+    /** Writes the current chat to a Markdown file in app storage and reports the path. */
+    fun exportChat() {
+        val list = _chat.value.filter { it.content.isNotBlank() }
+        if (list.isEmpty()) {
+            _actionMessage.value = "There is no chat to export yet."
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val dir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "exports").apply { mkdirs() }
+                val file = File(dir, "tierrun-chat-${System.currentTimeMillis()}.md")
+                val modelName = engine.loaded?.displayName ?: "model"
+                val md = buildString {
+                    append("# TierRun chat\n\n")
+                    append("- Model: ").append(modelName).append('\n')
+                    append("- Mode: ").append(_chatMode.value.label).append('\n')
+                    append("- Date: ").append(java.text.DateFormat.getDateTimeInstance().format(java.util.Date())).append("\n\n")
+                    list.forEach { turn ->
+                        append(if (turn.role == "user") "## You\n\n" else "## Assistant\n\n")
+                        append(turn.content.trim()).append("\n\n")
+                    }
+                }
+                file.writeText(md)
+                file.absolutePath
+            }
+            result.onSuccess { path -> _actionMessage.value = "Chat saved: $path" }
+                .onFailure { _actionMessage.value = "Could not save the chat: ${it.message ?: "storage error"}" }
+        }
+    }
+
+    /** Runs a short fixed reply to measure prompt and reply speed on this phone. */
+    fun runBenchmark() {
+        if (_engineState.value.generating || _engineState.value.loading || engine.loaded == null) {
+            _actionMessage.value = "Load a model and stop any reply first."
+            return
+        }
+        val prompt = "Write one short paragraph about the ocean."
+        val history = listOf(ChatTurn("user", prompt))
+        val promptEstimate = ContextCompactor.estimateTokens(history) + ContextCompactor.estimateTokens(LlamaEngine.SYSTEM_PROMPT)
+        stopRequest = null
+        _engineState.update { it.copy(generating = true, memoryNotice = null) }
+        viewModelScope.launch {
+            var result: GenerationResult? = null
+            var failure: String? = null
+            try {
+                result = withContext(Dispatchers.IO) {
+                    engine.generate(
+                        history = history,
+                        maxNewTokens = 48,
+                        temperature = 0.2f,
+                        systemPrompt = LlamaEngine.SYSTEM_PROMPT,
+                        stopReason = { stopRequest },
+                        onToken = { },
+                    )
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                failure = describeEngineError(t)
+            }
+            _engineState.update { it.copy(generating = false) }
+            stopRequest = null
+            val r = result
+            if (r == null) {
+                _actionMessage.value = failure ?: "Benchmark failed."
+                return@launch
+            }
+            val promptTps = if (r.firstTokenSeconds > 0.0) promptEstimate / r.firstTokenSeconds else 0.0
+            _benchmark.value = BenchmarkResult(
+                promptTps = promptTps,
+                replyTps = r.tokensPerSecond,
+                tokens = r.outputs,
+                firstTokenMs = (r.firstTokenSeconds * 1000).toLong(),
+                whenText = java.text.DateFormat.getTimeInstance().format(java.util.Date()),
+            )
+            _actionMessage.value = "Benchmark: reply ${Formatters.speed(r.tokensPerSecond)} · prompt ~${promptTps.toInt()} tok/s"
+        }
+    }
+
     fun stopGeneration() {
         if (_engineState.value.generating) stopRequest = "user"
     }
@@ -550,6 +724,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
     fun sendMessage(raw: String) {
         val text = raw.trim()
         if (text.isEmpty() || _engineState.value.generating || _engineState.value.loading) return
+        _chat.update { it + ChatTurn("user", text) }
+        startGeneration()
+    }
+
+    /** Removes the last reply and generates it again from the same user message. */
+    fun regenerateLast() {
+        if (_engineState.value.generating || _engineState.value.loading || engine.loaded == null) return
+        val list = _chat.value
+        val lastUserIndex = list.indexOfLast { it.role == "user" }
+        if (lastUserIndex < 0) return
+        _chat.value = list.take(lastUserIndex + 1)
+        startGeneration()
+    }
+
+    private fun startGeneration() {
         val info = engine.loaded ?: return
         val snapshot = DeviceProfiler.memorySnapshot(appContext)
         val plan = _plans.value[info.modelId]
@@ -562,15 +751,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
             return
         }
         _engineState.update { it.copy(memoryNotice = null) }
-        _chat.update { it + ChatTurn("user", text) + ChatTurn("assistant", "", stats = "thinking…") }
+        _chat.update { it + ChatTurn("assistant", "", stats = "thinking…") }
 
         val contextSize = plan?.contextSize ?: info.contextSize
-        val maxNew = minOf(512, max(32, contextSize / 2))
+        val wantNew = _chatSettings.value.replyLength
+        val maxNew = minOf(wantNew, max(32, contextSize / 2))
         // RAM share: recent turns use at most 60% of the context window. The older 40% lives on
         // ROM as a short summary, added to the system prompt below.
         val ramShareBudget = ContextCompactor.ramBudgetTokens(contextSize)
         val promptBudget = max(64, minOf(contextSize - maxNew - 24, ramShareBudget))
         val (promptTurns, dropped) = buildPromptPairs(_chat.value.dropLast(1), promptBudget)
+        val promptTokensEstimate = ContextCompactor.estimateTokens(promptTurns) + ContextCompactor.estimateTokens(buildSystemPrompt())
         refreshContextStatus()
         stopRequest = null
         _engineState.update { it.copy(generating = true, memoryNotice = null) }
@@ -598,6 +789,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
                     engine.generate(
                         history = promptTurns,
                         maxNewTokens = maxNew,
+                        temperature = _chatSettings.value.temperature,
                         systemPrompt = buildSystemPrompt(),
                         stopReason = { stopRequest },
                         onToken = { piece -> appendToAssistant(piece) },
@@ -610,7 +802,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
             }
             watchdogJob?.cancel()
             watchdogJob = null
-            finishGeneration(result, failure, dropped)
+            finishGeneration(result, failure, dropped, promptTokensEstimate)
         }
     }
 
@@ -623,7 +815,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
         }
     }
 
-    private fun finishGeneration(result: GenerationResult?, failure: String?, droppedTurns: Int) {
+    private fun finishGeneration(result: GenerationResult?, failure: String?, droppedTurns: Int, promptTokensEstimate: Int = 0) {
         val last = _chat.value.lastOrNull()
         if (result == null) {
             val message = failure ?: "Generation failed."
@@ -639,6 +831,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
             val stats = buildString {
                 if (result.outputs > 0) {
                     append(Formatters.speed(result.tokensPerSecond))
+                    if (promptTokensEstimate > 0 && result.firstTokenSeconds > 0.0) {
+                        append(" · prompt ~")
+                        append((promptTokensEstimate / result.firstTokenSeconds).toInt())
+                        append(" tok/s")
+                    }
                     append(" · approx. ")
                     append(result.outputs)
                     append(if (result.outputs == 1) " token" else " tokens")
@@ -670,15 +867,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
         _engineState.update { it.copy(generating = false) }
         stopRequest = null
         refreshContextStatus()
+        if (result != null) {
+            recordUsage(result)
+        }
         if (result != null && !result.stoppedByMemoryGuard) {
             launchBackgroundSummary()
         }
     }
 
+    private fun recordUsage(result: GenerationResult) {
+        if (result.outputs <= 0 || result.seconds <= 0.0) return
+        val current = _usageStats.value
+        val next = UsageStats(
+            replies = current.replies + 1,
+            tokens = current.tokens + result.outputs,
+            seconds = current.seconds + result.seconds,
+            bestTps = maxOf(current.bestTps, result.tokensPerSecond),
+        )
+        _usageStats.value = next
+        settings.edit()
+            .putInt(KEY_STAT_REPLIES, next.replies)
+            .putLong(KEY_STAT_TOKENS, next.tokens)
+            .putLong(KEY_STAT_SECONDS, java.lang.Double.doubleToLongBits(next.seconds))
+            .putLong(KEY_STAT_BEST_TPS, java.lang.Double.doubleToLongBits(next.bestTps))
+            .apply()
+    }
+
     // ------------------------------------------------------------------ context RAM/ROM split
 
     private fun buildSystemPrompt(): String {
-        val base = _chatMode.value.systemPrompt
+        val custom = _chatSettings.value.customInstructions.trim()
+        val base = if (custom.isBlank()) _chatMode.value.systemPrompt
+        else _chatMode.value.systemPrompt + "\n\nUser instructions:\n" + custom
         val summary = _contextStatus.value.summary
         if (summary.isBlank()) return base
         return base + "\n\nSummary of earlier conversation (older turns are saved on storage):\n" + summary
@@ -892,6 +1112,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
     companion object {
         private const val KEY_CONTEXT = "context_limit"
         private const val KEY_CHAT_MODE = "chat_mode"
+        private const val KEY_TURBO = "speed_turbo"
+        private const val KEY_REPLY_LENGTH = "reply_length"
+        private const val KEY_TEMPERATURE = "temperature"
+        private const val KEY_CUSTOM_INSTRUCTIONS = "custom_instructions"
+        private const val KEY_STAT_REPLIES = "stat_replies"
+        private const val KEY_STAT_TOKENS = "stat_tokens"
+        private const val KEY_STAT_SECONDS = "stat_seconds"
+        private const val KEY_STAT_BEST_TPS = "stat_best_tps"
         private const val STORAGE_RESERVE_BYTES = 128L * MemoryPlanner.MIB
         private const val STALE_TASK_MS = 6_000L
 

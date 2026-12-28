@@ -1,5 +1,9 @@
 package com.tierrun.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -26,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
@@ -40,6 +45,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -75,7 +82,16 @@ fun ChatScreen(vm: AppViewModel) {
     val device by vm.device.collectAsStateWithLifecycle()
     val mode by vm.chatMode.collectAsStateWithLifecycle()
     val ctx by vm.contextStatus.collectAsStateWithLifecycle()
+    val chatSettings by vm.chatSettings.collectAsStateWithLifecycle()
+    val benchmark by vm.benchmark.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
+    var showTune by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val copyText: (String) -> Unit = { text ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("TierRun reply", text))
+        Toast.makeText(context, "Reply copied", Toast.LENGTH_SHORT).show()
+    }
     val listState = rememberLazyListState()
     val lastLength = chat.lastOrNull()?.content?.length ?: 0
 
@@ -175,6 +191,29 @@ fun ChatScreen(vm: AppViewModel) {
                     TextButton(onClick = { vm.clearChat() }, enabled = !engine.generating && chat.isNotEmpty()) { Text("Clear chat") }
                     TextButton(onClick = { vm.selectTab(0) }) { Text("Models") }
                 }
+                // IDE-style toolbar for tuning, benchmark, regenerate and export.
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TextButton(onClick = { showTune = true }) { Text("⚙ Tune") }
+                    TextButton(onClick = { vm.runBenchmark() }, enabled = !engine.generating && !engine.loading) { Text("▶ Benchmark") }
+                    TextButton(
+                        onClick = { vm.regenerateLast() },
+                        enabled = !engine.generating && !engine.loading && chat.any { it.role == "user" },
+                    ) { Text("↻ Regenerate") }
+                    TextButton(
+                        onClick = { vm.exportChat() },
+                        enabled = !engine.generating && chat.any { it.content.isNotBlank() },
+                    ) { Text("⇩ Export .md") }
+                }
+                Text(
+                    "turbo ${if (chatSettings.turbo) "on" else "off"} · reply ${chatSettings.replyLength} tok · temp ${chatSettings.temperature}" +
+                        (if (chatSettings.customInstructions.isNotBlank()) " · custom rules on" else ""),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TierColors.TextFaint,
+                )
             }
         }
         // Chat theme selector.
@@ -218,8 +257,25 @@ fun ChatScreen(vm: AppViewModel) {
                     else "Auto-summary active · ${ctx.archivedTurns} older turns on ROM (${Formatters.bytes(ctx.romBytes)}) · RAM keeps the recent turns (60/40 split)",
                     style = MaterialTheme.typography.labelSmall,
                     color = TierColors.Violet,
+                    modifier = Modifier.weight(1f),
                 )
+                TextButton(
+                    onClick = { vm.clearSavedContext() },
+                    enabled = !engine.generating,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                ) { Text("Clear", style = MaterialTheme.typography.labelSmall) }
             }
+        }
+        if (benchmark != null) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Benchmark ${benchmark?.whenText}: reply ${Formatters.speed(benchmark?.replyTps ?: 0.0)} · " +
+                    "prompt ~${(benchmark?.promptTps ?: 0.0).toInt()} tok/s · ${benchmark?.tokens} tokens · " +
+                    "first token ${benchmark?.firstTokenMs} ms",
+                style = MaterialTheme.typography.labelSmall,
+                color = TierColors.Teal,
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp),
+            )
         }
         if (plan?.fit == FitLevel.TIGHT) {
             Text(
@@ -251,6 +307,18 @@ fun ChatScreen(vm: AppViewModel) {
                         color = TierColors.TextMuted,
                         textAlign = TextAlign.Center,
                     )
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        mode.prompts.forEach { prompt ->
+                            SuggestionChip(
+                                onClick = { input = prompt },
+                                label = { Text(prompt, maxLines = 1) },
+                            )
+                        }
+                    }
                 }
             } else {
                 LazyColumn(
@@ -264,6 +332,7 @@ fun ChatScreen(vm: AppViewModel) {
                             turn = turn,
                             pending = engine.generating && index == chat.lastIndex,
                             mode = mode,
+                            onCopy = copyText,
                         )
                     }
                 }
@@ -325,6 +394,16 @@ fun ChatScreen(vm: AppViewModel) {
                 Text(if (engine.generating) "Stop" else "Send", fontWeight = FontWeight.Bold)
             }
         }
+        if (showTune) {
+            ChatTuneDialog(
+                settings = chatSettings,
+                onTurbo = vm::setTurbo,
+                onReplyLength = vm::setReplyLength,
+                onTemperature = vm::setTemperature,
+                onInstructions = vm::setCustomInstructions,
+                onDismiss = { showTune = false },
+            )
+        }
     }
 }
 
@@ -358,7 +437,7 @@ private fun ContextMeter(used: Int, limit: Int, accent: Color) {
 }
 
 @Composable
-private fun ChatBubble(turn: ChatTurn, pending: Boolean, mode: ChatMode) {
+private fun ChatBubble(turn: ChatTurn, pending: Boolean, mode: ChatMode, onCopy: (String) -> Unit = {}) {
     val isUser = turn.role == "user"
     val shape = RoundedCornerShape(
         topStart = 16.dp,
@@ -417,8 +496,79 @@ private fun ChatBubble(turn: ChatTurn, pending: Boolean, mode: ChatMode) {
                     fontFamily = FontFamily.Monospace,
                 )
             }
+            if (!isUser && !pending && turn.content.isNotBlank() && !turn.isError) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(
+                        onClick = { onCopy(turn.content) },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    ) { Text("Copy", style = MaterialTheme.typography.labelSmall) }
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun ChatTuneDialog(
+    settings: ChatSettings,
+    onTurbo: (Boolean) -> Unit,
+    onReplyLength: (Int) -> Unit,
+    onTemperature: (Float) -> Unit,
+    onInstructions: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = TierColors.Panel,
+        title = { Text("Tune chat", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("SPEED PRESET", style = MaterialTheme.typography.labelSmall, color = TierColors.Teal)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = !settings.turbo, onClick = { onTurbo(false) }, label = { Text("Balanced") })
+                    FilterChip(selected = settings.turbo, onClick = { onTurbo(true) }, label = { Text("Turbo") })
+                }
+                Text(
+                    "Turbo uses every fast CPU core (up to 8). It can be faster, and warmer. Reload the model to apply.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TierColors.TextFaint,
+                )
+                Text("REPLY LENGTH", style = MaterialTheme.typography.labelSmall, color = TierColors.Teal)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(128 to "Short", 512 to "Normal", 1024 to "Long").forEach { (tokens, label) ->
+                        FilterChip(
+                            selected = settings.replyLength == tokens,
+                            onClick = { onReplyLength(tokens) },
+                            label = { Text("$label · $tokens") },
+                        )
+                    }
+                }
+                Text("CREATIVITY", style = MaterialTheme.typography.labelSmall, color = TierColors.Teal)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0.3f to "Precise", 0.7f to "Balanced", 1.0f to "Creative").forEach { (temp, label) ->
+                        FilterChip(
+                            selected = kotlin.math.abs(settings.temperature - temp) < 0.05f,
+                            onClick = { onTemperature(temp) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                Text("CUSTOM RULES (SYSTEM PROMPT)", style = MaterialTheme.typography.labelSmall, color = TierColors.Teal)
+                OutlinedTextField(
+                    value = settings.customInstructions,
+                    onValueChange = onInstructions,
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Example: answer in Hindi. Keep replies under 5 lines.") },
+                    maxLines = 4,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = TierColors.Violet,
+                        unfocusedBorderColor = TierColors.Border,
+                    ),
+                )
+            }
+        },
+        confirmButton = { Button(onClick = onDismiss) { Text("Done") } },
+    )
 }
 
 /** Small renderer that gives fenced code blocks an IDE-style panel and keeps prose readable. */
@@ -475,6 +625,9 @@ private fun MarkdownishText(text: String, mode: ChatMode) {
 @Composable
 fun DeviceScreen(vm: AppViewModel) {
     val d by vm.device.collectAsStateWithLifecycle()
+    val benchmark by vm.benchmark.collectAsStateWithLifecycle()
+    val stats by vm.usageStats.collectAsStateWithLifecycle()
+    val chatSettings by vm.chatSettings.collectAsStateWithLifecycle()
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -552,11 +705,40 @@ fun DeviceScreen(vm: AppViewModel) {
             )
         }
 
+        DeviceCard("Speed benchmark and usage") {
+            PlanRow("Speed preset", if (chatSettings.turbo) "Turbo (all fast cores, max 8)" else "Balanced", if (chatSettings.turbo) TierColors.Teal else TierColors.Text)
+            PlanRow("Reply length cap", "${chatSettings.replyLength} tokens")
+            PlanRow("Creativity (temperature)", "${chatSettings.temperature}")
+            PlanRow("Total replies", "${stats.replies}")
+            PlanRow("Total reply tokens", "${stats.tokens}")
+            PlanRow("Average reply speed", if (stats.replies > 0) Formatters.speed(stats.averageTps) else "No data yet", TierColors.Teal)
+            PlanRow("Best reply speed", if (stats.bestTps > 0.0) Formatters.speed(stats.bestTps) else "No data yet", TierColors.Green)
+            HorizontalDivider(color = TierColors.Divider, modifier = Modifier.padding(vertical = 4.dp))
+            if (benchmark == null) {
+                PlanRow("Benchmark", "Not run yet. Tap ▶ Benchmark in Chat.")
+            } else {
+                PlanRow("Last benchmark", benchmark?.whenText ?: "")
+                PlanRow("Reply speed", Formatters.speed(benchmark?.replyTps ?: 0.0), TierColors.Teal)
+                PlanRow("Prompt speed (approx.)", "~${(benchmark?.promptTps ?: 0.0).toInt()} tok/s")
+                PlanRow("First token delay", "${benchmark?.firstTokenMs} ms")
+                PlanRow("Tokens measured", "${benchmark?.tokens}")
+            }
+            Text(
+                "Speed depends on the model, quant, context size, heat and free RAM. Benchmark runs a fixed short " +
+                    "reply and does not save it to the chat.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TierColors.TextFaint,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+
         DeviceCard("Inference engine") {
             PlanRow("Engine", "llama.cpp via net.ladenthin:llama-android 6.0.0")
             PlanRow("Backends in this build", "CPU only · arm64-v8a + x86_64")
             PlanRow("Weight load mode", "mmap on · mlock off")
             PlanRow("Flash attention", "On")
+            PlanRow("Continuous batching", "On")
+            PlanRow("KV cache reuse", "On · ${com.tierrun.app.engine.LlamaEngine.CACHE_REUSE_TOKENS} token chunks")
             PlanRow("MoE expert cache", "Spare RAM after core + context")
             PlanRow("Parallel sequences", "1")
             PlanRow("Minimum Android", "9 (API 28)")
