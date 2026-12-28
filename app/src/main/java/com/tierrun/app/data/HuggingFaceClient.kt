@@ -71,7 +71,7 @@ class HuggingFaceClient(
             val path = obj.optString("path")
             val lower = path.lowercase()
             if (!lower.endsWith(".gguf")) continue
-            if (lower.contains("mmproj") || lower.contains("projector")) continue
+            if (isAuxiliaryGguf(lower)) continue
             if (isSplitGguf(lower)) continue
             val lfs = obj.optJSONObject("lfs")
             val size = lfs?.optLong("size", 0L)?.takeIf { it > 0L } ?: obj.optLong("size", 0L)
@@ -119,6 +119,20 @@ class HuggingFaceClient(
             .build()
 
         fun isSplitGguf(path: String): Boolean = SPLIT_RE.containsMatchIn(path.lowercase())
+
+        /**
+         * Vision projectors, multi-token-prediction draft heads and calibration files are GGUF
+         * files, but they are not full chat models. Listing them with "26B" and a small size
+         * confuses users, so they are skipped.
+         */
+        fun isAuxiliaryGguf(path: String): Boolean {
+            val lower = path.lowercase()
+            val name = lower.substringAfterLast('/')
+            if (lower.contains("mmproj") || lower.contains("projector")) return true
+            if (lower.contains("/mtp/") || name.startsWith("mtp-") || name.contains("-mtp.") || name.contains("_mtp.")) return true
+            if (name.contains("dflash") || name.contains("draft") || name.contains("imatrix") || name.contains("lora")) return true
+            return false
+        }
 
         fun resolveUrl(repoId: String, path: String): String {
             val builder = "https://huggingface.co".toHttpUrl().newBuilder()

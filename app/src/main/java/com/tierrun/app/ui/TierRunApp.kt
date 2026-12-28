@@ -6,6 +6,7 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,6 +71,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -82,7 +85,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.tierrun.app.core.Formatters
+import com.tierrun.app.data.HuggingFaceClient
 import com.tierrun.app.core.MemoryPlanner
+import com.tierrun.app.core.ModelSizeCheck
 import com.tierrun.app.model.DeviceProfile
 import com.tierrun.app.model.DownloadStatus
 import com.tierrun.app.model.DownloadTask
@@ -217,15 +222,25 @@ fun StatusPill(text: String, color: Color, modifier: Modifier = Modifier) {
 
 @Composable
 fun SectionTitle(title: String, subtitle: String? = null, modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp)) {
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        if (subtitle != null) {
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = TierColors.TextMuted,
-                modifier = Modifier.padding(top = 2.dp),
-            )
+    Row(
+        modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.width(4.dp).height(22.dp).clip(RoundedCornerShape(2.dp))
+                .background(Brush.verticalGradient(listOf(TierColors.Violet, TierColors.Teal))),
+        )
+        Spacer(Modifier.width(9.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TierColors.TextMuted,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
         }
     }
 }
@@ -296,8 +311,13 @@ fun ModelsScreen(vm: AppViewModel) {
         }
     }
 
-    val activeCount = tasks.values.count { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING }
-    val taskList = tasks.values.sortedByDescending { it.updatedAt }
+    val activeTasks = tasks.values
+        .filter { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING }
+        .sortedBy { it.updatedAt }
+    val endedTasks = tasks.values
+        .filter { it.status != DownloadStatus.QUEUED && it.status != DownloadStatus.RUNNING }
+        .sortedByDescending { it.updatedAt }
+    val libraryNames = remember(models) { models.map { it.fileName }.toSet() }
     val budget = MemoryPlanner.safeBudget(device)
     val planModel = models.firstOrNull { it.id == planModelId }
     val deleteModel = models.firstOrNull { it.id == deleteModelId }
@@ -308,9 +328,80 @@ fun ModelsScreen(vm: AppViewModel) {
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
+            ModelsHeader(
+                loadedName = loaded?.displayName,
+                budget = budget,
+                freeStorage = device.storageFreeBytes,
+                modelCount = models.size,
+            )
+        }
+        // Live download progress stays at the top of the Models tab.
+        if (activeTasks.isNotEmpty()) {
+            item {
+                SectionTitle(
+                    "Downloading now",
+                    "${activeTasks.size} active · one at a time, in order · progress updates live",
+                )
+            }
+            items(activeTasks, key = { "active_${it.id}" }) { task ->
+                DownloadRow(
+                    task = task,
+                    onCancel = { vm.cancelDownload(task.id) },
+                    onRetry = {
+                        askNotificationPermission()
+                        vm.retryDownload(task)
+                    },
+                    onDismiss = { vm.dismissDownload(task.id) },
+                )
+            }
+        }
+        item {
+            SectionTitle(
+                "Downloaded models",
+                if (models.isEmpty()) "No models yet. Download a GGUF file below."
+                else "${models.size} ready on this device · load, chat or delete here",
+            )
+        }
+        if (models.isEmpty()) {
+            item {
+                ElevatedCard(colors = CardDefaults.elevatedCardColors(containerColor = TierColors.Surface)) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("Start with a small model", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "On a phone, a 0.5B to 1B quantized model is the best first test. " +
+                                "Larger Mixture-of-Experts models can stream cold experts from storage, but speed depends on free RAM and storage.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TierColors.TextMuted,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+        } else {
+            item { ContextSelector(contextLimit, vm::setContextLimit) }
+            items(models, key = { "model_${it.id}" }) { model ->
+                val fallbackPlan = remember(model, device, contextLimit, plans) {
+                    plans[model.id] ?: MemoryPlanner.plan(device, MemoryPlanner.shapeOf(model), contextLimit, model.contextLength)
+                }
+                ModelCard(
+                    model = model,
+                    plan = plans[model.id] ?: fallbackPlan,
+                    isLoaded = loaded?.modelId == model.id,
+                    loadingThis = engineState.loading && engineState.loadingModelId == model.id,
+                    loadProgress = if (engineState.loading && engineState.loadingModelId == model.id) engineState.loadProgress else 0f,
+                    busy = engineState.loading || engineState.generating,
+                    onLoad = { vm.loadModel(model) },
+                    onUnload = { vm.unloadModel() },
+                    onDetails = { planModelId = model.id },
+                    onOpenChat = { vm.selectTab(1) },
+                    onDelete = { deleteModelId = model.id },
+                )
+            }
+        }
+        item {
             SectionTitle(
                 "Get a model",
-                "Safe RAM budget now: ${Formatters.bytes(budget)} · free storage: ${Formatters.bytes(device.storageFreeBytes)}",
+                "Search Hugging Face or paste a direct link · RAM budget ${Formatters.bytes(budget)} · free storage ${Formatters.bytes(device.storageFreeBytes)}",
             )
         }
         item {
@@ -342,22 +433,28 @@ fun ModelsScreen(vm: AppViewModel) {
                 filesError = if (selectedRepo == repo.id) filesError else null,
                 device = device,
                 contextLimit = contextLimit,
+                tasks = tasks,
+                libraryNames = libraryNames,
                 onSelect = { vm.selectRepo(repo) },
                 onDownload = { file ->
                     askNotificationPermission()
                     vm.downloadHfFile(repo, file)
                 },
+                onCancel = { id -> vm.cancelDownload(id) },
+                onRetry = { task ->
+                    askNotificationPermission()
+                    vm.retryDownload(task)
+                },
             )
         }
-        if (taskList.isNotEmpty()) {
+        if (endedTasks.isNotEmpty()) {
             item {
                 SectionTitle(
-                    "Downloads",
-                    if (activeCount > 0) "$activeCount active. Downloads run one at a time, in order. Partial files stay on disk for resume."
-                    else "Partial files stay on disk for resume.",
+                    "Download history",
+                    "Finished, paused and failed downloads. Partial files stay on disk for resume.",
                 )
             }
-            items(taskList, key = { "task_${it.id}" }) { task ->
+            items(endedTasks, key = { "ended_${it.id}" }) { task ->
                 DownloadRow(
                     task = task,
                     onCancel = { vm.cancelDownload(task.id) },
@@ -367,46 +464,6 @@ fun ModelsScreen(vm: AppViewModel) {
                     },
                     onDismiss = { vm.dismissDownload(task.id) },
                 )
-            }
-        }
-        item {
-            SectionTitle(
-                "On this device",
-                if (models.isEmpty()) "No models yet. Search above to get a GGUF file."
-                else "${models.size} model${if (models.size == 1) "" else "s"} · RAM plans update with free memory and context cap.",
-            )
-        }
-        item { ContextSelector(contextLimit, vm::setContextLimit) }
-        items(models, key = { "model_${it.id}" }) { model ->
-            val fallbackPlan = remember(model, device, contextLimit, plans) {
-                plans[model.id] ?: MemoryPlanner.plan(device, MemoryPlanner.shapeOf(model), contextLimit, model.contextLength)
-            }
-            ModelCard(
-                model = model,
-                plan = plans[model.id] ?: fallbackPlan,
-                isLoaded = loaded?.modelId == model.id,
-                loadingThis = engineState.loading && engineState.loadingModelId == model.id,
-                loadProgress = if (engineState.loading && engineState.loadingModelId == model.id) engineState.loadProgress else 0f,
-                busy = engineState.loading || engineState.generating,
-                onPlan = { planModelId = model.id },
-                onOpenChat = { vm.selectTab(1) },
-                onDelete = { deleteModelId = model.id },
-            )
-        }
-        if (models.isEmpty()) {
-            item {
-                ElevatedCard(colors = CardDefaults.elevatedCardColors(containerColor = TierColors.Surface)) {
-                    Column(Modifier.padding(16.dp)) {
-                        Text("Start with a small model", fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "On a phone, a 0.5B to 1B quantized model is the best first test. " +
-                                "Larger Mixture-of-Experts models can stream cold experts from storage, but speed depends on free RAM and storage.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TierColors.TextMuted,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
-                }
             }
         }
     }
@@ -548,7 +605,8 @@ private fun DownloaderCard(
             }
             HorizontalDivider(color = TierColors.Divider)
             Text(
-                "Pre-download checks treat the whole file as used. After download, TierRun reads GGUF metadata and plans the real hot and cold tiers.",
+                "Only full model files are listed. Split files, vision projectors, draft (MTP) files and imatrix files are skipped. " +
+                    "Pre-download checks treat the whole file as used. After download, TierRun reads GGUF metadata and plans the real hot and cold tiers.",
                 style = MaterialTheme.typography.labelSmall,
                 color = TierColors.TextMuted,
             )
@@ -565,11 +623,16 @@ private fun RepoCard(
     filesError: String?,
     device: DeviceProfile,
     contextLimit: Int,
+    tasks: Map<String, DownloadTask>,
+    libraryNames: Set<String>,
     onSelect: () -> Unit,
     onDownload: (HfFile) -> Unit,
+    onCancel: (String) -> Unit,
+    onRetry: (DownloadTask) -> Unit,
 ) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onSelect),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.elevatedCardColors(containerColor = if (selected) TierColors.SurfaceHigh else TierColors.Surface),
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -605,11 +668,16 @@ private fun RepoCard(
                 }
                 if (filesError != null) ErrorText(filesError)
                 files.forEach { file ->
+                    val fileName = HuggingFaceClient.hfFileName(repo.id, file.path)
                     FileRow(
                         file = file,
                         device = device,
                         contextLimit = contextLimit,
+                        task = tasks[file.downloadUrl],
+                        downloaded = libraryNames.contains(fileName),
                         onDownload = { onDownload(file) },
+                        onCancel = { onCancel(file.downloadUrl) },
+                        onRetry = { task -> onRetry(task) },
                     )
                 }
             }
@@ -622,22 +690,37 @@ private fun FileRow(
     file: HfFile,
     device: DeviceProfile,
     contextLimit: Int,
+    task: DownloadTask?,
+    downloaded: Boolean,
     onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onRetry: (DownloadTask) -> Unit,
 ) {
     val quick = remember(file.sizeBytes, device, contextLimit) {
         MemoryPlanner.quickEstimate(device, file.sizeBytes, contextLimit)
     }
+    val sizeWarning = remember(file.path, file.sizeBytes) { ModelSizeCheck.warning(file.path, file.sizeBytes) }
     val color = if (quick.fit == FitLevel.SAFE) TierColors.Green else TierColors.Amber
+    val active = task != null && (task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.QUEUED)
     Column(Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             StatusPill(file.quant, TierColors.Teal)
             Spacer(Modifier.width(8.dp))
             Text(Formatters.bytes(file.sizeBytes), style = MaterialTheme.typography.bodySmall, color = TierColors.Text)
             Spacer(Modifier.weight(1f))
-            Button(
-                onClick = onDownload,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-            ) { Text("Download") }
+            when {
+                downloaded -> StatusPill("Downloaded", TierColors.Green)
+                active -> TextButton(onClick = onCancel) { Text("Cancel") }
+                task != null && (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED) ->
+                    Button(
+                        onClick = { onRetry(task) },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) { Text(if (task.downloadedBytes > 0L) "Resume" else "Retry") }
+                else -> Button(
+                    onClick = onDownload,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) { Text("Download") }
+            }
         }
         Text(
             file.path.substringAfterLast('/'),
@@ -646,12 +729,51 @@ private fun FileRow(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
-        Text(
-            if (quick.fit == FitLevel.SAFE) "Pre-check: fits in safe RAM if dense"
-            else "Pre-check: larger than safe RAM (${Formatters.bytes(quick.safeBudgetBytes)} budget)",
-            style = MaterialTheme.typography.labelSmall,
-            color = color,
-        )
+        if (task != null && task.status == DownloadStatus.RUNNING) {
+            LinearProgressIndicator(
+                progress = task.fraction,
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                color = TierColors.Teal,
+                trackColor = TierColors.SurfaceHigher,
+            )
+            val detail = buildString {
+                append((task.fraction * 100).toInt().coerceIn(0, 100)).append("%")
+                if (task.totalBytes > 0L) {
+                    append(" · ").append(Formatters.bytes(task.downloadedBytes))
+                    append(" / ").append(Formatters.bytes(task.totalBytes))
+                }
+                if (task.bytesPerSecond > 0L) {
+                    append(" · ").append(Formatters.speedShort(task.bytesPerSecond))
+                    if (task.totalBytes > task.downloadedBytes) {
+                        append(" · ").append(Formatters.duration((task.totalBytes - task.downloadedBytes) / task.bytesPerSecond)).append(" left")
+                    }
+                }
+            }
+            Text(detail, style = MaterialTheme.typography.labelSmall, color = TierColors.Teal)
+        } else if (task != null && task.status == DownloadStatus.QUEUED) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                color = TierColors.Teal,
+                trackColor = TierColors.SurfaceHigher,
+            )
+            Text("Queued · waits for the current download", style = MaterialTheme.typography.labelSmall, color = TierColors.Teal)
+        } else if (task != null && !downloaded && (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELLED)) {
+            Text(
+                task.error ?: if (task.status == DownloadStatus.CANCELLED) "Paused · partial file kept for resume" else "Download failed",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (task.status == DownloadStatus.FAILED) TierColors.Red else TierColors.TextMuted,
+            )
+        }
+        if (sizeWarning != null) {
+            Text(sizeWarning, style = MaterialTheme.typography.labelSmall, color = TierColors.Red)
+        } else {
+            Text(
+                if (quick.fit == FitLevel.SAFE) "Pre-check: fits in safe RAM if dense"
+                else "Pre-check: larger than safe RAM (${Formatters.bytes(quick.safeBudgetBytes)} budget)",
+                style = MaterialTheme.typography.labelSmall,
+                color = color,
+            )
+        }
     }
 }
 
@@ -774,6 +896,46 @@ private fun ContextSelector(contextLimit: Int, onSelect: (Int) -> Unit) {
 }
 
 @Composable
+private fun ModelsHeader(
+    loadedName: String?,
+    budget: Long,
+    freeStorage: Long,
+    modelCount: Int,
+) {
+    Column(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Brush.horizontalGradient(listOf(TierColors.Violet.copy(alpha = 0.16f), TierColors.Surface)))
+            .border(1.dp, TierColors.BorderSoft, RoundedCornerShape(18.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text("Models", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text(
+            "Download, load and delete GGUF models on this phone. Weight files stay in app storage.",
+            style = MaterialTheme.typography.bodySmall,
+            color = TierColors.TextMuted,
+        )
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            StatusPill("$modelCount on device", TierColors.Teal)
+            StatusPill("RAM budget ${Formatters.bytes(budget)}", TierColors.Violet)
+            StatusPill("Free ${Formatters.bytes(freeStorage)}", TierColors.TextMuted)
+        }
+        if (loadedName != null) {
+            Text(
+                "Loaded now: $loadedName",
+                style = MaterialTheme.typography.labelSmall,
+                color = TierColors.Teal,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+@Composable
 private fun ModelCard(
     model: ModelRecord,
     plan: MemoryPlan,
@@ -781,12 +943,23 @@ private fun ModelCard(
     loadingThis: Boolean,
     loadProgress: Float,
     busy: Boolean,
-    onPlan: () -> Unit,
+    onLoad: () -> Unit,
+    onUnload: () -> Unit,
+    onDetails: () -> Unit,
     onOpenChat: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val color = fitColor(plan.fit)
-    ElevatedCard(colors = CardDefaults.elevatedCardColors(containerColor = TierColors.Surface)) {
+    val cardShape = RoundedCornerShape(18.dp)
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth().border(
+            1.dp,
+            if (isLoaded) TierColors.Teal.copy(alpha = 0.60f) else color.copy(alpha = 0.22f),
+            cardShape,
+        ),
+        shape = cardShape,
+        colors = CardDefaults.elevatedCardColors(containerColor = TierColors.Surface),
+    ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f)) {
@@ -815,14 +988,11 @@ private fun ModelCard(
                 color = TierColors.TextMuted,
             )
             Text(plan.summary, style = MaterialTheme.typography.bodySmall, color = TierColors.TextMuted, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Planned RAM ${Formatters.bytes(plan.plannedRamBytes)} · budget ${Formatters.bytes(plan.safeBudgetBytes)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (plan.plannedRamBytes <= plan.safeBudgetBytes) TierColors.Text else TierColors.Amber,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            Text(
+                "Planned RAM ${Formatters.bytes(plan.plannedRamBytes)} · budget ${Formatters.bytes(plan.safeBudgetBytes)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (plan.plannedRamBytes <= plan.safeBudgetBytes) TierColors.Text else TierColors.Amber,
+            )
             if (loadingThis) {
                 LinearProgressIndicator(
                     progress = loadProgress,
@@ -832,15 +1002,59 @@ private fun ModelCard(
                 )
                 Text("Loading model… ${(loadProgress * 100).toInt().coerceIn(0, 100)}%", style = MaterialTheme.typography.labelSmall, color = TierColors.Teal)
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onPlan, modifier = Modifier.weight(1f), enabled = !loadingThis) {
-                    Text(if (plan.canLoad) "Plan & load" else "View plan")
+            // Clear main actions: load or unload, chat, details and delete.
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = {
+                        when {
+                            isLoaded -> onUnload()
+                            !plan.canLoad -> onDetails()
+                            else -> onLoad()
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    enabled = !loadingThis && !busy,
+                    colors = if (isLoaded) ButtonDefaults.buttonColors(
+                        containerColor = TierColors.SurfaceHigher,
+                        contentColor = TierColors.Text,
+                    ) else ButtonDefaults.buttonColors(),
+                ) {
+                    Text(
+                        when {
+                            loadingThis -> "Loading…"
+                            isLoaded -> "Unload model"
+                            !plan.canLoad -> "View plan"
+                            plan.fit == FitLevel.TIGHT -> "Load anyway"
+                            else -> "Load model"
+                        },
+                    )
                 }
                 if (isLoaded) {
-                    OutlinedButton(onClick = onOpenChat) { Text("Chat") }
+                    OutlinedButton(onClick = onOpenChat, enabled = !busy) { Text("Chat") }
                 }
-                IconButton(onClick = onDelete, enabled = !busy) {
-                    Icon(Icons.Default.Delete, contentDescription = "Delete model", tint = TierColors.TextMuted)
+                OutlinedButton(onClick = onDetails, enabled = !loadingThis) { Text("Details") }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    model.fileName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TierColors.TextFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onDelete, enabled = !busy) {
+                    Icon(Icons.Default.Delete, contentDescription = null, tint = TierColors.Red, modifier = Modifier.width(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Delete", color = TierColors.Red)
                 }
             }
         }

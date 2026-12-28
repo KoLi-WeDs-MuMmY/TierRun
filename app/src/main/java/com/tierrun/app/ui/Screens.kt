@@ -111,7 +111,7 @@ fun ChatScreen(vm: AppViewModel) {
             Text("No model loaded", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
             Text(
-                "Pick a model on the Models tab, open its plan, and load it. The plan warns you how much RAM the model will use.",
+"Open the Models tab and tap Load model on a downloaded model. Tap Details to see the RAM plan first.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TierColors.TextMuted,
                 textAlign = TextAlign.Center,

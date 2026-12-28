@@ -12,6 +12,7 @@ import com.tierrun.app.core.ContextStore
 import com.tierrun.app.core.DeviceProfiler
 import com.tierrun.app.core.Formatters
 import com.tierrun.app.core.MemoryPlanner
+import com.tierrun.app.core.ModelSizeCheck
 import com.tierrun.app.data.DownloadRepository
 import com.tierrun.app.data.HuggingFaceClient
 import com.tierrun.app.data.ModelStore
@@ -337,7 +338,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
                 if (_selectedRepo.value == repo.id) {
                     _repoFiles.value = files
                     if (files.isEmpty()) {
-                        _filesError.value = "No single-file .gguf model found. Split files and mmproj files are not listed."
+                        _filesError.value = "No full model .gguf found. Split files, vision projectors, draft (MTP) files and imatrix files are not listed."
                     }
                 }
             } catch (c: CancellationException) {
@@ -409,6 +410,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
                 return false
             }
         }
+        val sizeWarning = if (totalBytes > 0L) ModelSizeCheck.warning(displayName.ifBlank { fileName }, totalBytes) else null
         val id = url
         val task = DownloadTask(
             id = id,
@@ -444,7 +446,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application), Co
             )
             _actionMessage.value = "Android could not start the download service."
         }
-        _actionMessage.value = null
+        _actionMessage.value = sizeWarning
         return true
     }
 
