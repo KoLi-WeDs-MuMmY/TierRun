@@ -39,11 +39,10 @@ jobs:
           curl -fsSL -A "Mozilla/5.0 TierRun/1.0" "$DL" -o /tmp/tierrun-src.tar.gz
           echo "afbb6fce19f61ae734ec1f5afe6b9855c67eb75e19e8f57521f8e509785f23ac  /tmp/tierrun-src.tar.gz" | sha256sum -c -
           tar -xzf /tmp/tierrun-src.tar.gz -C .
-          rm -f .github/workflows/import-source.yml
+          rm -f .github/workflows/android.yml
           mkdir -p /tmp/wrap
           (cd /tmp/wrap && touch settings.gradle && gradle wrapper --gradle-version 8.9 --distribution-type bin --no-daemon)
           cp /tmp/wrap/gradlew /tmp/wrap/gradlew.bat .
-          mkdir -p gradle/wrapper
           cp /tmp/wrap/gradle/wrapper/gradle-wrapper.jar /tmp/wrap/gradle/wrapper/gradle-wrapper.properties gradle/wrapper/
           chmod +x gradlew
           git config user.name "TierRun Builder"
